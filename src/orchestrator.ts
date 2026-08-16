@@ -261,6 +261,52 @@ export function timeoutChoice(onTimeout: Config["permissions"]["onTimeout"]): Wr
   return onTimeout === "proceed" ? "once" : "deny";
 }
 
+/** The prompt's headline. When a deadline applies it carries the seconds left, so the
+ *  same text works for the first paint and for every countdown tick. */
+export function writePromptMessage(
+  toolName: string,
+  perms: Pick<Config["permissions"], "onTimeout" | "promptTimeoutSeconds">,
+  remainingSeconds: number = perms.promptTimeoutSeconds,
+): string {
+  const q = `Allow outward write "${toolName}"?`;
+  if (perms.onTimeout === "wait") return q;
+  const outcome = timeoutChoice(perms.onTimeout) === "deny" ? "denied" : "allowed once";
+  return `${q} (no answer in ${Math.max(0, remainingSeconds)}s = ${outcome})`;
+}
+
+/**
+ * Arm the approval prompt's deadline and its once-a-second countdown, and return a
+ * stop function. Under `onTimeout: "wait"` nothing is armed and stop is a no-op.
+ *
+ * The deadline timer owns the decision and the ticker only repaints, so paint drift
+ * cannot move the deadline. Repainting works by rewriting `opts.message` (clack reads
+ * it on every render) and emitting the output stream's `resize` event, which is
+ * clack's own re-render trigger; its frame diff rewrites just the headline line.
+ */
+export function armWriteCountdown(
+  perms: Pick<Config["permissions"], "onTimeout" | "promptTimeoutSeconds">,
+  toolName: string,
+  opts: { message: string },
+  onExpire: () => void,
+  output: Pick<NodeJS.EventEmitter, "emit"> = process.stdout,
+): () => void {
+  if (perms.onTimeout === "wait") return () => {};
+  const totalMs = perms.promptTimeoutSeconds * 1000;
+  const deadline = Date.now() + totalMs;
+  const ticker = setInterval(() => {
+    opts.message = writePromptMessage(toolName, perms, Math.ceil((deadline - Date.now()) / 1000));
+    output.emit("resize");
+  }, 1000);
+  const timer = setTimeout(() => {
+    clearInterval(ticker);
+    onExpire();
+  }, totalMs);
+  return () => {
+    clearInterval(ticker);
+    clearTimeout(timer);
+  };
+}
+
 /** Prompt to approve an outward write: deny, allow for this run, or allow always for
  *  this role (persisted to ~/.chho2/approvals.json). Under onTimeout "deny"/"proceed"
  *  the prompt resolves that way after promptTimeoutSeconds; "wait" waits indefinitely.
@@ -270,24 +316,24 @@ async function confirmWrite(toolName: string, perms: Config["permissions"]): Pro
   if (!process.stdin.isTTY) return timeoutChoice(perms.onTimeout);
   const controller = new AbortController();
   let timedOut = false;
-  const timer =
-    perms.onTimeout === "wait"
-      ? undefined
-      : setTimeout(() => {
-          timedOut = true;
-          controller.abort();
-        }, perms.promptTimeoutSeconds * 1000);
-  const res = await select<WriteChoice>({
-    message: `Allow outward write "${toolName}"?`,
+  // Mutable so the countdown can rewrite the headline: @clack/prompts reads
+  // `message` from this object on every render.
+  const opts = {
+    message: writePromptMessage(toolName, perms),
     options: [
-      { value: "deny", label: "No" },
-      { value: "once", label: "Yes, for this run" },
-      { value: "always", label: "Yes, always for this role (persisted)" },
+      { value: "deny" as const, label: "No" },
+      { value: "once" as const, label: "Yes, for this run" },
+      { value: "always" as const, label: "Yes, always for this role (persisted)" },
     ],
-    initialValue: "deny",
+    initialValue: "deny" as WriteChoice,
     signal: controller.signal,
+  };
+  const stopCountdown = armWriteCountdown(perms, toolName, opts, () => {
+    timedOut = true;
+    controller.abort();
   });
-  if (timer) clearTimeout(timer);
+  const res = await select<WriteChoice>(opts);
+  stopCountdown();
   if (timedOut) {
     const choice = timeoutChoice(perms.onTimeout);
     console.log(`  ◷ no answer in ${perms.promptTimeoutSeconds}s — ${choice === "deny" ? "denying" : "proceeding"} (permissions.onTimeout: ${perms.onTimeout})`);
