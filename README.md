@@ -54,7 +54,7 @@ Orchestrator       ── ModelProvider interface ──┐  swappable "brain"
 Capabilities = MCP clients                       └─ vercel        (Vercel AI SDK: Anthropic/OpenAI/Gemini/Ollama)
   playwright · github/gitlab/gitea · atlassian · figma (read) · figma-edit (write)
         │
-Cross-cutting: config · permissions · notifier · JSONL audit
+Cross-cutting: config · permissions · notifier · JSONL audit · orchestration (workflows) · resume (pause/schedule)
 ```
 
 The only provider-specific part is the **brain** (a `ModelProvider`); every
@@ -153,6 +153,65 @@ Copy [.chho2.example.json](.chho2.example.json) to `.chho2.json` (per-repo) or
   non-interactive run a gated write is denied unless `onTimeout` is `proceed`.
 - `audit` — every action is appended to a **JSONL** log with tokens, cost, and
   memory usage.
+
+## Multi-agent workflows
+
+A task can declare a `workflow` instead of running as one agent — fan out into
+several sub-agents, either sequentially (each seeing the previous one's output) or
+in parallel. It's declared in the task's YAML, same as everything else; no core
+changes needed:
+
+```yaml
+- id: regression-sweep-fanout
+  label: Regression sweep (fan-out)
+  workflow:
+    mode: parallel        # or "pipeline"
+    synthesize: true      # parallel only: run one more step over all outputs
+    steps:
+      - id: home
+        label: Home page
+        goal: Check the home page for console errors.
+      - id: login
+        label: Login page
+        goal: Check the login page for console errors.
+```
+
+In `pipeline` mode, a step's `goal` can reference `{{prior}}`, substituted with
+every earlier step's output. Each step can also override `capabilities`/`tools`
+(same meaning as a plain task's); unset falls back to the task's/role's.
+
+Before fanning out, chho2 shows the sub-agent count and a rough token-usage
+estimate and asks you to proceed, run the task as a single agent instead, or
+cancel — controlled by `orchestration.confirmBeforeFanOut` (default `true`).
+`orchestration.maxConcurrentAgents` (default `3`) caps how many sub-agents run at
+once: each one may spawn its own MCP server processes (Docker containers, OAuth
+bridges), so this bounds host resource usage, not just API concurrency.
+
+## Pausing & resuming on rate limits
+
+When a run hits a provider rate limit or subscription-quota exhaustion (not a
+code or permission failure), chho2 pauses instead of failing: it saves the run's
+state under `~/.chho2/runs/<runId>.json` and either schedules a one-shot OS job
+(`at` on Linux/macOS, Task Scheduler on Windows) to resume automatically at the
+exact reset time, or — when no exact reset time is known, or
+`resume.scheduleMethod` is `"foreground-poll"` — keeps the process alive and
+retries with capped backoff. Either way the exact command registered is printed
+and written to the audit log, never applied silently. Resuming continues the
+*same conversation*: a claude-agent run replays its SDK session, a vercel run
+replays its saved transcript — not a fresh retry from scratch.
+
+- `resume.enabled` (default `true`) turns this off entirely (a rate limit then
+  fails the run as before).
+- `resume.scheduleMethod`: `"os-scheduler"` (default) or `"foreground-poll"`.
+- `resume.pollBackoff.{initialSeconds,maxSeconds}`: backoff used only when no
+  exact reset time is available (e.g. a raw `ANTHROPIC_API_KEY` 429 via
+  claude-agent gives no response headers to read one from).
+- Resume manually any time with `agent-chho2 resume <runId>` (the id printed when
+  it paused).
+
+`~/.chho2/runs/*.json` can contain task inputs and partial model transcripts —
+the same third-party-data-flow caveat as the audit log applies (see below);
+secret-shaped values are redacted before writing, same as the audit log.
 
 ## Safety & privacy
 

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { WorkflowSpecSchema } from "../orchestration/types.js";
 
 export const TaskSchema = z.object({
   id: z.string(),
@@ -20,6 +21,13 @@ export const TaskSchema = z.object({
    * reliable selection, especially for smaller models). Unset = all tools.
    */
   tools: z.array(z.string()).optional(),
+  /**
+   * Optional multi-agent fan-out for this task. When set, the task runs through
+   * src/orchestration/engine.ts (pipeline or parallel sub-agents) instead of a
+   * single provider.run() call. Declared purely in the role YAML — no core
+   * changes needed to add a workflow to a new task.
+   */
+  workflow: WorkflowSpecSchema.optional(),
 });
 export type Task = z.infer<typeof TaskSchema>;
 

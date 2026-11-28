@@ -2,6 +2,23 @@ import type { ModelProvider, Message, RunOptions, RunResult, RunStep } from "./t
 import { prunedLaunchArgs } from "../mcp/registry.js";
 
 /**
+ * A claude-agent run failure, carrying the last coarse rate-limit/overloaded signal
+ * the SDK surfaced (if any) — see src/resume/detect.ts, which reads `apiError` to
+ * classify this as a rate-limit pause instead of a hard failure. No exact reset time
+ * is available here (the SDK does not expose response headers to query() callers);
+ * only the subscription `rate_limit_event` path (RunOptions.onRateLimit) gives one.
+ */
+export class ClaudeAgentRunError extends Error {
+  constructor(
+    message: string,
+    readonly apiError?: { status: number | null; kind: string },
+  ) {
+    super(message);
+    this.name = "ClaudeAgentRunError";
+  }
+}
+
+/**
  * Drives Claude via the Claude Agent SDK using a Claude Code subscription token
  * (CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`) — no separate API billing.
  * Falls back to ANTHROPIC_API_KEY if present (the SDK honors the standard auth
@@ -69,6 +86,7 @@ export class ClaudeAgentProvider implements ModelProvider {
         disallowedTools: ["AskUserQuestion"],
         ...(hasMcp ? { mcpServers } : { tools: [] }),
         ...(canUseTool ? { canUseTool } : {}),
+        ...(opts.resumeSessionId ? { resume: opts.resumeSessionId } : {}),
       },
     });
 
@@ -77,14 +95,42 @@ export class ClaudeAgentProvider implements ModelProvider {
     let costUsd: number | undefined;
     let contextWindow = 0;
     let peakContext = 0;
+    // Coarse rate-limit signal for a raw API key (no subscription rate_limit_event
+    // reaches us for that case — see src/resume/detect.ts): the SDK's own internal
+    // retry notices are the only structured hint before it gives up and the run
+    // throws, so the last one seen is attached to that thrown error.
+    let lastApiError: { status: number | null; kind: string } | undefined;
 
     for await (const message of q) {
       if (opts.signal?.aborted) {
         await q.interrupt?.();
         break;
       }
-      if (message.type === "assistant") {
+      if (message.type === "system" && message.subtype === "init") {
+        opts.onSessionId?.(message.session_id);
+      } else if (message.type === "system" && message.subtype === "api_retry") {
+        lastApiError = { status: message.error_status, kind: message.error };
+      } else if (message.type === "rate_limit_event") {
+        const info = message.rate_limit_info;
+        // "allowed_warning" means quota is close but not yet exhausted — only an
+        // actual rejection should pause the run.
+        if (info.status === "rejected") {
+          opts.onRateLimit?.({
+            // resetsAt is an epoch-ms timestamp per the SDK's subscription rate-limit API.
+            resetAt: info.resetsAt !== undefined ? new Date(info.resetsAt) : undefined,
+            scope:
+              info.rateLimitType === "five_hour"
+                ? "subscription-5h"
+                : info.rateLimitType === "seven_day" ||
+                    info.rateLimitType === "seven_day_opus" ||
+                    info.rateLimitType === "seven_day_sonnet"
+                  ? "subscription-7d"
+                  : "unknown",
+          });
+        }
+      } else if (message.type === "assistant") {
         for (const step of extractSteps(message)) opts.onStep?.(step);
+        if (message.error) lastApiError = { status: null, kind: message.error };
         // Track the largest context the model processed (for context-window %).
         const tu = (message as { message?: { usage?: Record<string, number | undefined> } }).message
           ?.usage;
@@ -127,7 +173,10 @@ export class ClaudeAgentProvider implements ModelProvider {
           text = message.result;
         } else {
           const errs = (message as { errors?: string[] }).errors?.join("; ") ?? message.subtype;
-          throw new Error(`claude-agent run failed (${message.subtype}): ${errs}`);
+          throw new ClaudeAgentRunError(
+            `claude-agent run failed (${message.subtype}): ${errs}`,
+            lastApiError,
+          );
         }
       }
     }

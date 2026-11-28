@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Config } from "./config/schema.js";
 import type { Role, Task } from "./roles/types.js";
-import { select } from "@clack/prompts";
+import { select, isCancel } from "@clack/prompts";
 import { resolveCapabilities, missingRequiredEnv, isOutwardWrite, canonicalToolName } from "./mcp/registry.js";
 import { unauthedInteractiveCaps } from "./mcp/auth.js";
 import { decide } from "./permissions/policy.js";
@@ -9,7 +9,21 @@ import { approvedForRole, persistApproval } from "./permissions/approvals.js";
 import { createProvider } from "./providers/registry.js";
 import { AuditLogger, memSnapshot } from "./audit/logger.js";
 import { makeNotifier } from "./notify/notifier.js";
-import type { PermissionVerdict, RunStep } from "./providers/types.js";
+import type {
+  ModelProvider,
+  PermissionFn,
+  PermissionVerdict,
+  RateLimitInfo,
+  RunResult,
+  RunStep,
+  TokenUsage,
+} from "./providers/types.js";
+import type { WorkflowStep } from "./orchestration/types.js";
+import { runWorkflow, WorkflowPauseError, type StepRunner, type WorkflowResult } from "./orchestration/engine.js";
+import { estimateWorkflowTokens } from "./orchestration/estimate.js";
+import { classifyRunError } from "./resume/detect.js";
+import { writeRunState, readRunState, deleteRunState, type RunState, type ResumeHandle } from "./resume/state.js";
+import { registerResume } from "./resume/scheduler.js";
 
 // Tools that are never allowed, regardless of permission mode.
 const HARD_DENY = [/run_code_unsafe/i];
@@ -23,69 +37,225 @@ export interface RunTaskArgs {
   config: Config;
 }
 
-export async function runTask({ role, task, inputs, config }: RunTaskArgs): Promise<void> {
+export async function runTask(args: RunTaskArgs): Promise<void> {
   const runId = `${isoNow().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
-  const audit = new AuditLogger(config.audit.dir, runId);
-  // Best-effort notifications on completion/failure (feature B). Configured channels
-  // with a missing secret are silently skipped; a failed send never breaks the run.
-  const notifier = makeNotifier(config.notify);
+  await runOrResume({ ...args, runId });
+}
 
-  // A task may scope itself to a subset of the role's capabilities so the run does
-  // not start MCP servers (and load tools) it will never use.
-  const capabilities = task.capabilities ?? role.capabilities;
-  const { resolved, unknown } = resolveCapabilities(capabilities);
-  if (unknown.length) {
-    console.warn(`  (skipping unconfigured capabilities: ${unknown.join(", ")})`);
-  }
-  // Drop capabilities whose required credentials are absent, so the run proceeds
-  // with the tools it can use rather than launching a server that cannot authenticate.
-  const ready = resolved.filter((spec) => {
-    const missing = missingRequiredEnv(spec);
-    if (missing.length) {
-      console.warn(`  (skipping ${spec.name}: missing ${missing.join(", ")} in env)`);
-      return false;
-    }
-    return true;
-  });
-
-  // Pre-flight: a remote capability that authenticates via interactive OAuth must
-  // already have a cached token, or the run would hang waiting on a browser mid-task.
-  // Refuse early with the exact command to fix it.
-  const needAuth = unauthedInteractiveCaps(ready);
-  if (needAuth.length) {
-    const cmds = needAuth.map((n) => `agent-chho2 auth ${n}`).join("\n    ");
-    await audit.log({
-      ts: isoNow(), role: role.id, task: task.id, action: "task.preflight",
-      mode: config.permissions.mode, result: "error",
-      error: `not authenticated: ${needAuth.join(", ")}`,
-    });
-    console.error(
-      `\n✗ Not authenticated for: ${needAuth.join(", ")}. Authenticate once, then re-run:\n    ${cmds}`,
-    );
-    console.log(`audit: ${audit.path}`);
+/**
+ * Re-enter a run paused earlier for a rate limit: reconstructs the provider call
+ * (session resume for claude-agent, transcript replay for vercel) and continues
+ * from the paused workflow step, if any. Called by `agent-chho2 resume <runId>`
+ * (direct or OS-scheduler-invoked) and by the in-process foreground-poll fallback.
+ */
+export async function resumeTask(runId: string, roles: Role[], config: Config): Promise<void> {
+  const state = await readRunState(runId);
+  if (!state) {
+    console.error(`No paused run found for ${runId} (already resumed, or its state file is gone).`);
     process.exitCode = 1;
     return;
   }
+  const role = roles.find((r) => r.id === state.roleId);
+  const task = role?.tasks.find((t) => t.id === state.taskId);
+  if (!role || !task) {
+    console.error(`Paused run ${runId} refers to an unknown role/task (${state.roleId}/${state.taskId}).`);
+    process.exitCode = 1;
+    return;
+  }
+  // Honor the provider config recorded at pause time, not whatever config.provider
+  // says now, so a mid-config-change resume still continues the same conversation
+  // with the same brain.
+  await runOrResume({
+    role,
+    task,
+    inputs: state.inputs,
+    config: { ...config, provider: state.provider },
+    runId,
+    resumeState: state,
+  });
+}
 
+interface InternalRunArgs extends RunTaskArgs {
+  runId: string;
+  resumeState?: RunState;
+  pollAttempt?: number;
+}
+
+type AggregatedResult = {
+  text: string;
+  usage: TokenUsage;
+  costUsd?: number;
+  contextWindow?: number;
+  contextUsed?: number;
+};
+
+async function runOrResume({
+  role,
+  task,
+  inputs,
+  config,
+  runId,
+  resumeState,
+  pollAttempt,
+}: InternalRunArgs): Promise<void> {
+  const audit = new AuditLogger(config.audit.dir, runId);
+  const notifier = makeNotifier(config.notify);
   const provider = await createProvider(config.provider);
   await provider.ensureReady();
 
-  console.log(`\n▶ ${role.label} / ${task.label}`);
+  console.log(`\n▶ ${role.label} / ${task.label}${resumeState ? " (resuming)" : ""}`);
   console.log(
     `  provider: ${config.provider.id} (${config.provider.model})  ·  outputStyle: ${config.outputStyle}`,
   );
-  console.log(
-    `  MCP: ${ready.map((r) => r.name).join(", ") || "none"}  ·  permissions: ${config.permissions.mode}\n`,
-  );
+  console.log(`  permissions: ${config.permissions.mode}`);
 
-  // Outward writes the user approved interactively during this run (so a repeated
-  // write isn't re-prompted). Not persisted across runs — see TODO.
   const sessionGrants = new Set<string>();
+  const permission = makePermission({ role, task, config, audit, notifier, sessionGrants });
 
-  const permission = async (
-    toolName: string,
-    input: Record<string, unknown>,
-  ): Promise<PermissionVerdict> => {
+  // Signals captured across however many sub-agent steps this run makes, read back
+  // in the catch block below to classify (and resume from) a rate-limit pause.
+  let capturedRateLimit: RateLimitInfo | undefined;
+  let sessionId: string | undefined;
+  let latestMessages: unknown[] | undefined;
+  // Only the first step actually executed after a resume should replay the saved
+  // session/transcript — every step after that starts its own fresh conversation.
+  let resumeHandleConsumed = false;
+
+  let stepNo = 0;
+  const makeOnStep =
+    (prefix: string) =>
+    (step: RunStep): void => {
+      if (step.kind === "tool-call" && step.toolName) {
+        stepNo += 1;
+        console.log(`  ⚙ [${prefix}${stepNo}] ${step.toolName}`);
+      } else if (step.kind === "text" && step.text?.trim()) {
+        console.log(`  · ${prefix}${truncate(step.text.trim().split("\n")[0] ?? "", 120)}`);
+      }
+    };
+
+  const runOneStep = async (step: WorkflowStep, prefix: string): Promise<RunResult> => {
+    const useResume = !resumeHandleConsumed && resumeState !== undefined;
+    resumeHandleConsumed = true;
+    return runAgentStep({
+      role,
+      task,
+      step,
+      config,
+      provider,
+      audit,
+      permission,
+      onStep: makeOnStep(prefix),
+      onRateLimit: (info) => {
+        capturedRateLimit = info;
+      },
+      onSessionId: (id) => {
+        sessionId = id;
+      },
+      onMessages: (msgs) => {
+        latestMessages = msgs;
+      },
+      resumeSessionId: useResume && resumeState!.resume.kind === "claude-session" ? resumeState!.resume.sessionId : undefined,
+      resumeMessages:
+        useResume && resumeState!.resume.kind === "message-transcript" ? resumeState!.resume.messages : undefined,
+    });
+  };
+
+  const runStep: StepRunner = async (step) => {
+    const r = await runOneStep(step, `${step.label}: `);
+    return { text: r.text, usage: r.usage, costUsd: r.costUsd };
+  };
+
+  const startedMs = Date.now();
+  try {
+    let aggregated: AggregatedResult;
+    if (task.workflow) {
+      const decision = await maybeConfirmWorkflow(task.label, task.workflow, config, Boolean(resumeState));
+      if (decision === "cancelled") {
+        console.log("Cancelled.");
+        return;
+      }
+      if (decision === "single") {
+        aggregated = await runOneStep({ id: task.id, label: task.label, goal: buildGoal(task, inputs) }, "");
+      } else {
+        const wf: WorkflowResult = await runWorkflow(task.workflow, runStep, {
+          maxConcurrentAgents: config.orchestration.maxConcurrentAgents,
+          resumeFrom: resumeState?.workflow,
+        });
+        aggregated = wf;
+      }
+    } else {
+      aggregated = await runOneStep({ id: task.id, label: task.label, goal: buildGoal(task, inputs) }, "");
+    }
+    await reportSuccess({ role, task, audit, notifier, startedMs, aggregated });
+    await deleteRunState(runId);
+  } catch (err) {
+    const progress = err instanceof WorkflowPauseError ? err.progress : undefined;
+    const cause = err instanceof WorkflowPauseError ? err.sourceError : err;
+    const rateLimit = classifyRunError(config.provider.id, cause, capturedRateLimit);
+    if (rateLimit && config.resume.enabled) {
+      await pauseAndSchedule({
+        runId,
+        role,
+        task,
+        inputs,
+        config,
+        audit,
+        notifier,
+        rateLimit,
+        sessionId,
+        latestMessages,
+        workflow: progress,
+        pollAttempt: pollAttempt ?? 0,
+      });
+      return;
+    }
+    await reportFailure({ role, task, audit, notifier, err: cause });
+  }
+}
+
+/** Shows the opt-in/skip prompt for a workflow task (estimated token usage bump),
+ *  unless confirmation is off, there's no TTY to ask on, or this is a resume (never
+ *  re-prompt mid-workflow). */
+async function maybeConfirmWorkflow(
+  taskLabel: string,
+  spec: Task["workflow"],
+  config: Config,
+  isResuming: boolean,
+): Promise<"run" | "single" | "cancelled"> {
+  if (!spec) return "run";
+  if (isResuming || !config.orchestration.confirmBeforeFanOut || !process.stdin.isTTY) return "run";
+  const est = estimateWorkflowTokens(spec);
+  const choice = await select({
+    message:
+      `"${taskLabel}" declares a ${spec.mode} workflow: ${est.agentCount} sub-agent` +
+      `${est.agentCount === 1 ? "" : "s"}, ~${est.estTokens.toLocaleString()} tokens estimated (rough, not a billing figure). Proceed?`,
+    options: [
+      { value: "run" as const, label: "Run as planned" },
+      { value: "single" as const, label: "Skip — run as a single agent instead" },
+      { value: "cancel" as const, label: "Cancel" },
+    ],
+    initialValue: "run" as const,
+  });
+  if (isCancel(choice) || choice === "cancel") return "cancelled";
+  return choice;
+}
+
+function makePermission({
+  role,
+  task,
+  config,
+  audit,
+  notifier,
+  sessionGrants,
+}: {
+  role: Role;
+  task: Task;
+  config: Config;
+  audit: AuditLogger;
+  notifier: ReturnType<typeof makeNotifier>;
+  sessionGrants: Set<string>;
+}): PermissionFn {
+  return async (toolName: string, input: Record<string, unknown>): Promise<PermissionVerdict> => {
     if (HARD_DENY.some((re) => re.test(toolName))) {
       await audit.log({
         ts: isoNow(), role: role.id, task: task.id, action: toolName,
@@ -151,75 +321,246 @@ export async function runTask({ role, task, inputs, config }: RunTaskArgs): Prom
         `with permissions.mode: allowlist, or approve it when prompted.`,
     };
   };
+}
 
-  let stepNo = 0;
-  const onStep = (step: RunStep): void => {
-    if (step.kind === "tool-call" && step.toolName) {
-      stepNo += 1;
-      console.log(`  ⚙ [${stepNo}] ${step.toolName}`);
-    } else if (step.kind === "text" && step.text?.trim()) {
-      console.log(`  · ${truncate(step.text.trim().split("\n")[0] ?? "", 120)}`);
-    }
-  };
+interface AgentStepArgs {
+  role: Role;
+  task: Task;
+  step: WorkflowStep;
+  config: Config;
+  provider: ModelProvider;
+  audit: AuditLogger;
+  permission: PermissionFn;
+  onStep: (step: RunStep) => void;
+  onRateLimit: (info: RateLimitInfo) => void;
+  onSessionId: (id: string) => void;
+  onMessages: (msgs: unknown[]) => void;
+  resumeSessionId?: string;
+  resumeMessages?: unknown[];
+}
 
-  const startedMs = Date.now();
-  try {
-    const capabilityHints = ready
-      .map((s) => s.promptHint?.())
-      .filter((h): h is string => Boolean(h));
-    const result = await provider.run({
-      system: [buildSystemPrompt(role, task, config.outputStyle), ...capabilityHints].join("\n\n"),
-      messages: [{ role: "user", content: buildGoal(task, inputs) }],
-      mcpServers: ready.map((r) => ({ name: r.name, command: r.command, args: r.args })),
-      allowedTools: task.tools,
-      maxTurns: 25,
-      permission,
-      onStep,
-    });
-    const ms = Date.now() - startedMs;
-    const mem = memSnapshot();
-
-    const u = result.usage;
-    const cacheStr =
-      u.cacheRead || u.cacheCreation ? ` (cache r${u.cacheRead ?? 0}/w${u.cacheCreation ?? 0})` : "";
-    const ctxPct =
-      result.contextWindow && result.contextUsed
-        ? Math.round((result.contextUsed / result.contextWindow) * 100)
-        : undefined;
-    const ctxStr =
-      ctxPct !== undefined ? ` · ctx ${ctxPct}% (${result.contextUsed}/${result.contextWindow})` : "";
-
-    console.log("\n── result ──");
-    console.log(result.text.trim() || "(no text returned)");
-    console.log(
-      `\n◷ tokens in ${u.input}, out ${u.output}, total ${u.total}${cacheStr}` +
-        (result.costUsd !== undefined ? ` · $${result.costUsd.toFixed(4)}` : "") +
-        ` · mem ${mem.rssMB}MB · ${ms} ms${ctxStr}` +
-        (task.steps.length ? ` · ${stepNo} tool calls / ${task.steps.length} steps planned` : ""),
-    );
-    await audit.log({
-      ts: isoNow(), role: role.id, task: task.id, action: "task.complete",
-      tokens: result.usage, costEst: result.costUsd, ctxPct, result: "ok",
-    });
-    console.log(`audit: ${audit.path}`);
-    await notifier.send(
-      `✅ ${role.label} / ${task.label} — done`,
-      `${truncate(result.text.trim() || "(no text returned)", 600)}\n\n` +
-        `tokens ${u.total} · ${ms} ms · audit ${audit.path}`,
-    );
-  } catch (err) {
-    await audit.log({
-      ts: isoNow(), role: role.id, task: task.id, action: "task.run",
-      result: "error", error: (err as Error).message,
-    });
-    console.error(`\n✗ ${(err as Error).message}`);
-    console.log(`audit: ${audit.path}`);
-    await notifier.send(
-      `🚨 ${role.label} / ${task.label} — ERROR`,
-      `${(err as Error).message}\n\naudit ${audit.path}`,
-    );
-    process.exitCode = 1;
+/**
+ * Runs exactly one sub-agent turn (a plain task's only step, or one workflow
+ * step): resolves this step's capabilities, pre-flights interactive auth, and
+ * drives the provider. Shared by the plain single-task path and every step of a
+ * fan-out workflow, so permission/audit/rate-limit handling never diverges.
+ */
+async function runAgentStep({
+  role,
+  task,
+  step,
+  config,
+  provider,
+  audit,
+  permission,
+  onStep,
+  onRateLimit,
+  onSessionId,
+  onMessages,
+  resumeSessionId,
+  resumeMessages,
+}: AgentStepArgs): Promise<RunResult> {
+  const capabilities = step.capabilities ?? task.capabilities ?? role.capabilities;
+  const { resolved, unknown } = resolveCapabilities(capabilities);
+  if (unknown.length) {
+    console.warn(`  (skipping unconfigured capabilities: ${unknown.join(", ")})`);
   }
+  const ready = resolved.filter((spec) => {
+    const missing = missingRequiredEnv(spec);
+    if (missing.length) {
+      console.warn(`  (skipping ${spec.name}: missing ${missing.join(", ")} in env)`);
+      return false;
+    }
+    return true;
+  });
+
+  const needAuth = unauthedInteractiveCaps(ready);
+  if (needAuth.length) {
+    const cmds = needAuth.map((n) => `agent-chho2 auth ${n}`).join("\n    ");
+    await audit.log({
+      ts: isoNow(), role: role.id, task: task.id, action: "task.preflight",
+      mode: config.permissions.mode, result: "error",
+      error: `not authenticated: ${needAuth.join(", ")}`,
+    });
+    throw new Error(`Not authenticated for: ${needAuth.join(", ")}. Authenticate once, then re-run:\n    ${cmds}`);
+  }
+
+  console.log(`  MCP: ${ready.map((r) => r.name).join(", ") || "none"}`);
+  const capabilityHints = ready.map((s) => s.promptHint?.()).filter((h): h is string => Boolean(h));
+
+  return provider.run({
+    system: [buildSystemPrompt(role, task, config.outputStyle), ...capabilityHints].join("\n\n"),
+    messages: [{ role: "user", content: step.goal }],
+    mcpServers: ready.map((r) => ({ name: r.name, command: r.command, args: r.args })),
+    allowedTools: step.tools ?? task.tools,
+    maxTurns: 25,
+    permission,
+    onStep,
+    onRateLimit,
+    onSessionId,
+    onMessages,
+    resumeSessionId,
+    resumeMessages,
+  });
+}
+
+async function reportSuccess({
+  role,
+  task,
+  audit,
+  notifier,
+  startedMs,
+  aggregated,
+}: {
+  role: Role;
+  task: Task;
+  audit: AuditLogger;
+  notifier: ReturnType<typeof makeNotifier>;
+  startedMs: number;
+  aggregated: AggregatedResult;
+}): Promise<void> {
+  const ms = Date.now() - startedMs;
+  const mem = memSnapshot();
+  const u = aggregated.usage;
+  const cacheStr =
+    u.cacheRead || u.cacheCreation ? ` (cache r${u.cacheRead ?? 0}/w${u.cacheCreation ?? 0})` : "";
+  const ctxPct =
+    aggregated.contextWindow && aggregated.contextUsed
+      ? Math.round((aggregated.contextUsed / aggregated.contextWindow) * 100)
+      : undefined;
+  const ctxStr =
+    ctxPct !== undefined ? ` · ctx ${ctxPct}% (${aggregated.contextUsed}/${aggregated.contextWindow})` : "";
+
+  console.log("\n── result ──");
+  console.log(aggregated.text.trim() || "(no text returned)");
+  console.log(
+    `\n◷ tokens in ${u.input}, out ${u.output}, total ${u.total}${cacheStr}` +
+      (aggregated.costUsd !== undefined ? ` · $${aggregated.costUsd.toFixed(4)}` : "") +
+      ` · mem ${mem.rssMB}MB · ${ms} ms${ctxStr}`,
+  );
+  await audit.log({
+    ts: isoNow(), role: role.id, task: task.id, action: "task.complete",
+    tokens: u, costEst: aggregated.costUsd, ctxPct, result: "ok",
+  });
+  console.log(`audit: ${audit.path}`);
+  await notifier.send(
+    `✅ ${role.label} / ${task.label} — done`,
+    `${truncate(aggregated.text.trim() || "(no text returned)", 600)}\n\n` +
+      `tokens ${u.total} · ${ms} ms · audit ${audit.path}`,
+  );
+}
+
+async function reportFailure({
+  role,
+  task,
+  audit,
+  notifier,
+  err,
+}: {
+  role: Role;
+  task: Task;
+  audit: AuditLogger;
+  notifier: ReturnType<typeof makeNotifier>;
+  err: unknown;
+}): Promise<void> {
+  const message = (err as Error).message;
+  await audit.log({
+    ts: isoNow(), role: role.id, task: task.id, action: "task.run", result: "error", error: message,
+  });
+  console.error(`\n✗ ${message}`);
+  console.log(`audit: ${audit.path}`);
+  await notifier.send(`🚨 ${role.label} / ${task.label} — ERROR`, `${message}\n\naudit ${audit.path}`);
+  process.exitCode = 1;
+}
+
+/**
+ * Persist a rate-limited run and either schedule an OS-level job to resume it at
+ * the exact reset time, or — when there is no exact reset time, or scheduleMethod
+ * is "foreground-poll" — keep this process alive and poll with capped backoff.
+ */
+async function pauseAndSchedule({
+  runId,
+  role,
+  task,
+  inputs,
+  config,
+  audit,
+  notifier,
+  rateLimit,
+  sessionId,
+  latestMessages,
+  workflow,
+  pollAttempt,
+}: {
+  runId: string;
+  role: Role;
+  task: Task;
+  inputs: Record<string, string>;
+  config: Config;
+  audit: AuditLogger;
+  notifier: ReturnType<typeof makeNotifier>;
+  rateLimit: RateLimitInfo;
+  sessionId?: string;
+  latestMessages?: unknown[];
+  workflow?: RunState["workflow"];
+  pollAttempt: number;
+}): Promise<void> {
+  const resume: ResumeHandle = sessionId
+    ? { kind: "claude-session", sessionId }
+    : { kind: "message-transcript", messages: latestMessages ?? [] };
+  const state: RunState = {
+    runId, roleId: role.id, taskId: task.id, inputs, provider: config.provider,
+    workflow, rateLimit, resume, pausedAt: isoNow(), status: "paused",
+  };
+  const file = await writeRunState(state);
+
+  const scopeLabel =
+    rateLimit.scope === "subscription-5h" ? "5-hour subscription limit"
+    : rateLimit.scope === "subscription-7d" ? "7-day subscription limit"
+    : rateLimit.scope === "api-quota" ? "API rate limit"
+    : "rate limit";
+  await audit.log({
+    ts: isoNow(), role: role.id, task: task.id, action: "task.pause",
+    result: "skipped", error: `rate-limited (${rateLimit.scope})`,
+  });
+
+  if (config.resume.scheduleMethod === "os-scheduler" && rateLimit.resetAt) {
+    const scheduled = await registerResume(runId, rateLimit.resetAt);
+    console.log(`\n⏸ paused — ${scopeLabel}. Resuming ~${rateLimit.resetAt.toISOString()}.`);
+    console.log(`  scheduled (${scheduled.method}): ${scheduled.command}`);
+    console.log(`  state: ${file}`);
+    await audit.log({
+      ts: isoNow(), role: role.id, task: task.id, action: "resume.scheduled", result: "ok",
+      payload: { method: scheduled.method, command: scheduled.command, resetAt: rateLimit.resetAt.toISOString() },
+    });
+    await notifier.send(
+      `⏸ ${role.label} / ${task.label} — paused (${scopeLabel})`,
+      `Resuming automatically around ${rateLimit.resetAt.toISOString()}.\n` +
+        `Scheduled via ${scheduled.method}: ${scheduled.command}\n` +
+        `Run state: ${file}\nManual resume: agent-chho2 resume ${runId}`,
+    );
+    return;
+  }
+
+  // No exact reset time (classifyRunError couldn't determine one), or
+  // scheduleMethod is "foreground-poll": stay alive and retry with backoff instead
+  // of scheduling an OS job for an unknown — or deliberately not OS-scheduled — time.
+  const backoff = config.resume.pollBackoff;
+  const delayMs = Math.min(backoff.initialSeconds * 2 ** pollAttempt, backoff.maxSeconds) * 1000;
+  console.log(`\n⏸ paused — ${scopeLabel}. Polling in the foreground (attempt ${pollAttempt + 1}, next in ~${Math.round(delayMs / 1000)}s).`);
+  console.log(`  state: ${file}`);
+  if (pollAttempt === 0) {
+    await notifier.send(
+      `⏸ ${role.label} / ${task.label} — paused (${scopeLabel})`,
+      `Polling in the foreground to resume automatically.\nRun state: ${file}\nManual resume: agent-chho2 resume ${runId}`,
+    );
+  }
+  await sleep(delayMs);
+  await runOrResume({ role, task, inputs, config, runId, resumeState: state, pollAttempt: pollAttempt + 1 });
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function buildSystemPrompt(role: Role, task: Task, outputStyle: Config["outputStyle"]): string {

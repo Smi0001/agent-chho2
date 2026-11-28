@@ -61,6 +61,10 @@ export async function main(argv: string[]): Promise<void> {
     await runRun(argv.slice(1), roles, config);
     return;
   }
+  if (cmd === "resume") {
+    await runResume(argv.slice(1), roles, config);
+    return;
+  }
   if (cmd && cmd.startsWith("-")) {
     console.error(`Unknown option: ${cmd}\n`);
     console.log(renderHelp(roles));
@@ -142,6 +146,19 @@ async function runRun(args: string[], roles: Role[], config: Config): Promise<vo
   }
   const { runTask } = await import("./orchestrator.js");
   await runTask({ role, task, inputs, config });
+}
+
+/** Resume a run paused earlier for a rate limit (invoked directly, or by the
+ *  OS-scheduled job / foreground-poll fallback registered when it paused). */
+async function runResume(args: string[], roles: Role[], config: Config): Promise<void> {
+  const runId = args[0];
+  if (!runId) {
+    console.error("usage: agent-chho2 resume <runId>");
+    process.exitCode = 1;
+    return;
+  }
+  const { resumeTask } = await import("./orchestrator.js");
+  await resumeTask(runId, roles, config);
 }
 
 /** Connect an MCP capability and list its tools (deterministic connectivity check). */
