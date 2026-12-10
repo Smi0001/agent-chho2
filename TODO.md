@@ -4,6 +4,27 @@ Pending work and recorded decisions for agent-chho2.
 
 ## Pending
 
+### Resume: no exact reset time for a raw API-key 429 via claude-agent
+
+`src/providers/claude-agent.ts`'s `query()` consumer never sees HTTP response
+headers (confirmed against the SDK's bundled `@anthropic-ai/sdk` error classes) —
+only the coarse `rate_limit`/`overloaded` strings and an `api_retry`/`error_status`
+number. So a direct `ANTHROPIC_API_KEY` 429 (no claude.ai subscription
+`rate_limit_event`) classifies as `scope: "api-quota"` with no `resetAt`, and
+`resume.scheduleMethod: "os-scheduler"` falls back to the in-process
+`pollBackoff` loop for that case regardless of config — there is no OS job to
+schedule without a target time. The `vercel` provider path does not have this gap
+(its `APICallError` carries the vendor's reset headers directly).
+
+### Resume: Windows schtasks path is unverified
+
+`src/resume/scheduler.ts`'s `scheduleViaSchtasks` (XML task definition with a
+delete-after-run trigger) has not been exercised on a real Windows machine —
+same caveat this project already carries for figma-edit's Windows runbook
+(see "Live-verify figma-edit end to end" below) before it was separately
+verified. If `at`/`atd` is also missing on a POSIX box, both platforms fall back
+to the detached foreground-timer, which does not survive a reboot.
+
 ### figma-express ships in the free npm package (decision 2026-08-10)
 
 v0.1.0 publishes from main with the Designer role and the `figma-express` registration

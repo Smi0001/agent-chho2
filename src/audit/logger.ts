@@ -7,6 +7,9 @@ const SECRET_KEY = /(token|api[-_]?key|secret|password|authorization|cookie)/i;
 /** Recursively redact secret-looking keys before anything is written to disk. */
 export function redact(value: unknown): unknown {
   if (value == null || typeof value !== "object") return value;
+  // Date has no enumerable own properties, so the generic object branch below
+  // would silently flatten it to {} — pass it through unchanged instead.
+  if (value instanceof Date) return value;
   if (Array.isArray(value)) return value.map(redact);
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {

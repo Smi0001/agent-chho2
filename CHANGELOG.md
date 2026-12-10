@@ -7,6 +7,15 @@ adheres to [Semantic Versioning](https://semver.org/).
 The interactive CLI shows unread entries from this file as **What's New** when you
 upgrade (feature H).
 
+## [Unreleased]
+
+### Changed
+- The outward-write prompt shows a live countdown when a deadline applies, e.g.
+  `Allow outward write "…"? (no answer in 7s = denied)`, rewritten each second until
+  it resolves. The deadline timer owns the decision and the countdown only repaints,
+  so a slow repaint cannot move the deadline. Under `onTimeout: "wait"` the prompt is
+  unchanged and waits indefinitely.
+
 ## [0.2.0] - 2026-08-10
 
 ### Added

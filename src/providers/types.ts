@@ -36,6 +36,18 @@ export interface McpServerLaunch {
   args: string[];
 }
 
+/**
+ * Normalized rate-limit/quota signal, surfaced by a provider while a run is in
+ * progress (claude-agent's subscription rate_limit_event) or reconstructed from a
+ * thrown error (vercel's APICallError headers). `resetAt` is exact when the
+ * provider tells us; otherwise resume falls back to capped backoff polling.
+ */
+export interface RateLimitInfo {
+  resetAt?: Date;
+  retryAfterSec?: number;
+  scope: "subscription-5h" | "subscription-7d" | "api-quota" | "unknown";
+}
+
 export interface PermissionVerdict {
   allow: boolean;
   message?: string;
@@ -68,6 +80,24 @@ export interface RunOptions {
   permission?: PermissionFn;
   onStep?: (step: RunStep) => void;
   signal?: AbortSignal;
+  /** claude-agent only: fires for every subscription rate_limit_event the SDK
+   *  streams, with an exact reset time — used to schedule a resume. */
+  onRateLimit?: (info: RateLimitInfo) => void;
+  /** claude-agent only: the session id from the run's init message, needed to
+   *  resume this exact conversation (via `resume: sessionId`) in a later process. */
+  onSessionId?: (sessionId: string) => void;
+  /** Resume a previous claude-agent session instead of starting a new one
+   *  (ignored by providers that don't support cross-process session resume). */
+  resumeSessionId?: string;
+  /** vercel only: fires with the running transcript (initial messages + every
+   *  completed step's generated messages) after each step, so the orchestrator
+   *  always holds a resumable transcript even if a later step throws. Opaque to
+   *  the orchestrator — round-tripped as-is into `resumeMessages` on a later run. */
+  onMessages?: (messages: unknown[]) => void;
+  /** vercel only: resume a prior run by replaying its saved transcript instead of
+   *  starting a fresh `messages` array (paired with a continuation user turn in
+   *  `messages`, appended after this). */
+  resumeMessages?: unknown[];
 }
 
 export interface RunResult {

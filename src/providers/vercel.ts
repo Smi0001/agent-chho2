@@ -101,15 +101,29 @@ export class VercelProvider implements ModelProvider {
         }),
       );
 
+      // Resuming a prior run replays its saved transcript verbatim, then appends
+      // opts.messages as the continuation turn (rather than starting fresh).
+      const continuationTurns = opts.messages.map(
+        (m) => ({ role: m.role, content: m.content }) as ModelMessage,
+      );
+      const initialMessages = opts.resumeMessages
+        ? [...(opts.resumeMessages as ModelMessage[]), ...continuationTurns]
+        : continuationTurns;
+      let transcript: ModelMessage[] = initialMessages;
+
       const result = await generateText({
         model,
         system: opts.system,
-        messages: opts.messages.map((m) => ({ role: m.role, content: m.content })) as ModelMessage[],
+        messages: initialMessages,
         tools,
         stopWhen: stepCountIs(opts.maxTurns ?? 12),
         abortSignal: opts.signal,
-        onStepFinish: ({ text: stepText }) => {
+        onStepFinish: ({ text: stepText, response }) => {
           if (stepText?.trim()) opts.onStep?.({ kind: "text", text: stepText });
+          if (response?.messages?.length) {
+            transcript = transcript.concat(response.messages);
+            opts.onMessages?.(transcript);
+          }
         },
       });
 
